@@ -29,7 +29,7 @@ LANGKAH 1 — UNGGAH FOLDER INI (pilih SATU)
         Seret ISI folder ini, bukan berkas .zip: unggahan lewat peramban dibatasi 25 MiB per berkas (dan 100 berkas sekali unggah), sedangkan ZIP-nya sekitar 26 MiB.
         Berkas terbesar di dalam folder ini 20,6 MiB, jadi semuanya muat. Bila GitHub menjawab "Commit failed ... file is too large", keluarkan .zip dari daftar lalu
         ulangi, atau pakai GitHub Desktop atau git (batas 100 MiB per berkas). Langkah rinci GitHub Desktop: PANDUAN-PASANG-LENGKAP.html di ZIP lengkap, bagian iPhone.
-     2. Settings > Pages > Source: Deploy from a branch > pilih cabang main dan folder / (root) > Save.
+     2. Settings > Pages > Source: Deploy from a branch > pilih cabang main dan folder / (root) > Save. Kolom Custom domain biarkan KOSONG.
      3. Tunggu beberapa menit; alamatnya https://NAMA-ANDA.github.io/NAMA-REPO/ (tanda / di akhir ikut).
      Catatan: GitHub Pages gratis untuk repositori PUBLIK; repositori pribadi membutuhkan paket berbayar. Repositori publik berarti berkas
      aplikasinya bisa dilihat orang; itu aman karena tidak ada kunci/rahasia di dalamnya (tidak ada kunci sama sekali).
@@ -99,6 +99,24 @@ LANGKAH 4 (OPSIONAL) — TAUTKAN DENGAN PERANGKAT LAIN, UNTUK KEPERLUAN JARAK JA
      5. Kembali berdiri sendiri kapan saja: "Putuskan" (alamat dan kode tetap tersimpan agar bisa menyambung lagi); "Lupakan laptop" menghapusnya dari iPhone.
         Mengganti ACCESS_KEY di laptop mencabut semua perangkat yang tersambung.
      Tersambung ke laptop TIDAK memindahkan otak AI ke laptop: AI iPhone tetap di iPhone. Untuk meminjam otak laptop, pakai 4A.
+
+CARA BICARA (TANPA TOMBOL BICARA)
+  1. Ketuk reaktor satu kali: mikrofon menyala dan ketukan itu berarti "sekarang saya bicara kepadamu". Pemakaian pertama memuat pengenal ucapan di iPhone dulu
+     (subtitle: "Memuat/Mengunduh pengenal suara... NN%", lalu "Pengenal suara siap. Silakan bicara."); unduhan pertama butuh Wi-Fi dan hanya sekali.
+  2. Ucapan PERTAMA sesudah ketukan selalu diterima tanpa kata panggil ("jam berapa sekarang", "buka peta"). Sesudahnya awali dengan "Jarvis, ...", "Friday, ..." atau
+     "ID NAVY, ..."; selama percakapan berjalan (bawaan 25 detik) lanjutan tidak perlu kata panggil. Ingin bicara tanpa kata panggil lagi: ketuk bagian layar yang kosong.
+  3. Bila ID NAVY mendengar tetapi tidak merasa dipanggil, ia memberi tahu: pemberitahuan "Terdengar: ..." memuat kalimatnya, alasannya, dan tombol "Proses" untuk
+     menjalankannya saat itu juga. Obrolan dengan orang lain yang jelas bukan perintah tetap disaring.
+  4. Ketuk reaktor lagi untuk membisukan mikrofon; ketuk saat asisten menjawab untuk menghentikannya.
+  Pengaturan > "Mendengarkan (tanpa tombol bicara)": "Siapa yang ditanggapi" (Cerdas / Bila dipanggil / Semua), saklar "Tanpa kata panggil", dan "Jendela percakapan".
+
+  BILA SUARA TIDAK DIPROSES, lihat apa yang tampil:
+  - "Terdengar: ..." = suara terbaca, hanya tidak dikenali sebagai panggilan: awali "Jarvis," atau ketuk "Proses".
+  - "Suara Anda masuk, tetapi belum terbaca jelas" = terlalu pelan atau bising: dekatkan iPhone, ulangi.
+  - "Mengunduh pengenal suara" tak kunjung selesai = Wi-Fi putus: ketuk reaktor dua kali untuk memulai ulang; keadaan pengenal ucapan juga tampil di Pengaturan > "AI di perangkat".
+  - "Pengenal suara tidak menjawab" / "Suara tidak terputar (timeout)" = mesin suara macet dan dihentikan otomatis; jawaban tetap tampil sebagai teks. Ulangi, atau Pengaturan >
+    "Mesin suara" > "Suara sistem".
+  - Tidak ada izin mikrofon: Pengaturan iPhone > Safari > Mikrofon (atau ikon layar utama), lalu buka ulang ID NAVY.
 
 SUARA, BAHASA, SAPAAN
   Suara: JARVIS memakai suara pria berlogat Inggris yang tenang (Alan) dan FRIDAY suara wanita berlogat Irlandia (Jenny); keduanya suara neural Piper yang berjalan di
@@ -176,7 +194,8 @@ BATAS YANG JUJUR
     pembuatnya; unduhan suara dari Hugging Face pun belum dicoba dengan sumber sungguhan. Suara aktor film tidak ditiru. Suara "Arunika" adalah layanan awan dan tidak bisa
     dipasang di perangkat; yang ada di iPhone adalah suara pembaca berita Indonesia (News TTS). Bila terdengar patah-patah, ubah Pengaturan > "Mesin suara" ke "Suara sistem"
     dan pilih suara terbaik di Pengaturan iPhone > Aksesibilitas > Konten Ucapan > Suara > Bahasa Indonesia (unduh versi "Enhanced/Premium").
-    Pengenal ucapan Whisper mengerti bahasa Indonesia, tetapi akurasinya pada logat dan kebisingan belum diukur.
+    Pengenal ucapan Whisper mengerti bahasa Indonesia, tetapi akurasinya pada logat dan kebisingan belum diukur. Pemuatan Whisper (WebGPU atau prosesor), izin mikrofon, dan
+    perilaku suara di Safari iPhone sungguhan juga belum pernah dicoba pembuatnya; bagian "CARA BICARA" di atas memuat apa yang perlu diperiksa bila suara tidak diproses.
   - Belajar mandiri = mengingat kosakata, pelafalan, koreksi, dan kebiasaan Anda, serta menyetel pilihan model dan suara dari kecepatan yang terukur. Bobot model AI tidak
     dilatih ulang, dan daftar ratusan kata slang bawaan disusun pembuatnya: ejaan dan nuansa slang daerah tertentu bisa meleset (ajari kata yang meleset).
   - "Selalu aktif" = selama aplikasi terbuka dan layar menyala. iOS menangguhkan halaman web saat layar terkunci atau aplikasi di latar belakang.

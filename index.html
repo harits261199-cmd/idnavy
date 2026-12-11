@@ -4084,7 +4084,7 @@ NK.sync = {
 const H = {};
 const V = {
   tts: null, dict: null, kind: 'none', owns: false, soundOn: null, langs: null,
-  state: 'idle', lastReason: null, heard: false, pending: 0, bq: 0,
+  state: 'idle', lastReason: null, heard: false, pending: 0, bq: 0, qEnd: 0, wd: { min: 8000, perChar: 130, slack: 8000 },       // wd: pengawas suara macet (md); uji boleh memperpendek
   dState: 'idle', dReason: null, notGranted: false, browserVoices: 0,
   dKind: 'none', dBlocked: false, dLang: 'id-ID'
 };
@@ -4164,9 +4164,15 @@ function browserSay(text, o) {
       u.rate = NK.clamp((o.rate || 1) * pr.rate * rate, 0.6, 1.6); u.pitch = pr.pitch;
       u.onstart = () => { V.heard = true; browserSetState('speaking'); pulseLevel(); };
       u.onboundary = () => pulseLevel();
-      const done = r => { V.bq = Math.max(0, V.bq - 1); if (!V.bq) browserSetState('idle', r.ok ? 'completed' : 'stopped'); res(r); };
+      let fin = false, wd = 0;                                                  // selesai SEKALI: onend/onerror asli, atau pengawas di bawah, mana yang lebih dulu
+      const done = r => { if (fin) return; fin = true; clearTimeout(wd); V.bq = Math.max(0, V.bq - 1); if (!V.bq) { V.qEnd = 0; browserSetState('idle', r.ok ? 'completed' : 'stopped'); } res(r); };
       u.onend = () => done({ ok: true }); u.onerror = e => done({ ok: false, code: (e && e.error) || 'error' });
       V.bq++; queued = true; browserSetState('starting'); speechSynthesis.speak(u);
+      /* pengaman: iOS kadang tidak mengirim onend/onerror (sesi audio terputus/diinterupsi). Tanpa ini status "berbicara" macet selamanya dan mikrofon tidak pernah dibuka lagi.
+         Batas = perkiraan lama seluruh antrean sampai kalimat ini (±130 md/huruf, dibagi laju) + cadangan 8 dtk; kalimat yang masih mengantre tidak ikut terpotong. */
+      const now = Date.now(), est = Math.round(String(text).length * V.wd.perChar / Math.max(0.5, u.rate || 1)); V.qEnd = Math.max(now, V.qEnd || 0) + est;
+      const arm = ms => { wd = setTimeout(() => { if (fin) return; if (V.state === 'paused') { arm(10000); return; } try { speechSynthesis.cancel(); } catch (_) {} done({ ok: false, code: 'timeout' }); }, ms); };
+      arm(Math.max(V.wd.min, V.qEnd - now + V.wd.slack));
     } catch (e) { if (queued) { V.bq = Math.max(0, V.bq - 1); if (!V.bq) browserSetState('idle', 'stopped'); } res({ ok: false, code: 'error', message: e && e.message }); }
   });
 }
@@ -4741,10 +4747,11 @@ async function handle(pcm, ms) {
   if (S.enroll) { S.enroll(pcm, ms); return; }
   const v = check(pcm);
   if (S.lock && S.owner && !v.ok) { emit('ignored', { reason: v.reason, d: v.d, T: v.T, ms }); return; }
+  const at = Date.now() - (ms || 0);                                                 // kira-kira kapan ucapan dimulai (pengenalan bisa tertunda saat model baru dimuat)
   S.busy++; emit('state', { state: 'processing' });
   try {
     const r = await recognize(pcm);
-    if (r.text) emit('text', { text: r.text, owner: v, ms, sttMs: r.ms, gain: r.gain }); else emit('ignored', { reason: 'tidak ada ucapan jelas', ms });
+    if (r.text) emit('text', { text: r.text, owner: v, ms, sttMs: r.ms, gain: r.gain, at }); else emit('ignored', { reason: 'tidak ada ucapan jelas', ms, at });
   } catch (e) { emit('error', { code: (e && e.code) || 'stt_error', message: e && e.message }); }
   finally { S.busy--; if (S.on && !S.busy) emit('state', { state: 'listening' }); }
 }
@@ -4845,12 +4852,29 @@ function classify(text, ctx) {
   return out;
 }
 
-/* penengah (opsional): model cepat memutuskan kasus ragu-ragu. ask(promptText) → Promise<string>. Gagal/timeout ⇒ abaikan (aman). */
-async function arbitrate(text, ctx, ask) {
-  if (typeof ask !== 'function') return false;
+/* penengah (opsional): model cepat memutuskan kasus ragu-ragu. ask(promptText) → Promise<string>.
+   arbitrateEx → 'yes' (untuk asisten) | 'no' (untuk orang lain) | 'none' (model tak menjawab/galat/terlalu lama). arbitrate → boolean; tanpa jawaban ⇒ false (aman). */
+async function arbitrateEx(text, ctx, ask) {
+  if (typeof ask !== 'function') return 'none';
   const prompt = 'Kamu penyaring ucapan untuk asisten suara bernama ID NAVY. Pemilik sedang berada di dekat orang lain. Putuskan apakah ucapan berikut DITUJUKAN KEPADA ASISTEN (perintah, pertanyaan, permintaan, ngobrol dengan AI) atau KEPADA ORANG LAIN / bicara sendiri / menceritakan sesuatu.\n'
     + (ctx && ctx.last ? 'Ucapan asisten sebelumnya: "' + String(ctx.last).slice(0, 160) + '"\n' : '') + 'Ucapan: "' + String(text).slice(0, 300) + '"\nJawab hanya satu kata: ASISTEN atau ORANG.';
-  try { const r = await Promise.race([ask(prompt), new Promise(res => setTimeout(() => res(''), 6000))]); return /^\s*ASISTEN\b/i.test(String(r || '')); } catch (_) { return false; }
+  try {
+    const r = String(await Promise.race([ask(prompt), new Promise(res => setTimeout(() => res(''), (ctx && ctx.timeoutMs) || 6000))]) || '');
+    if (/^\s*ASISTEN\b/i.test(r)) return 'yes'; if (/^\s*ORANG\b/i.test(r)) return 'no'; return 'none';
+  } catch (_) { return 'none'; }
+}
+async function arbitrate(text, ctx, ask) { return (await arbitrateEx(text, ctx, ask)) === 'yes'; }
+
+/* ucapan PERTAMA sesudah pemilik sengaja mengetuk untuk bicara: ketukan itu sendiri adalah "panggilan", jadi diterima tanpa kata panggil.
+   Tetap ditolak: suara bukan pemilik, mode "Bila dipanggil" (pilihan sengaja), gumaman/bunyi singkat tak bermakna, dan ucapan yang jelas bercerita atau menyapa orang lain
+   ("kemarin aku ketemu dia…", "Pak, berkasnya…"). Sapaan/obrolan ringan ("halo apa kabar") diterima: itulah yang orang katakan pertama kali kepada asisten. */
+function classifyFirst(text, ctx) {
+  ctx = ctx || {}; const r = classify(text, ctx);
+  if (r.direct || ctx.ownerOk === false || ctx.mode === 'wake_only') return r;
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (raw.length < 2 || FILLER.test(raw) || !/[a-z0-9\u00c0-\u024f]/i.test(raw)) return r;
+  const low = raw.toLowerCase(); if (NARR.test(low) || OTHER_LEAD.test(low) || OTHER_TAIL.test(raw)) return r;
+  r.direct = true; r.unsure = false; r.score = Math.max(r.score, 0.7); r.reason = 'ucapan pertama setelah ketukan'; r.text = raw; return r;
 }
 
 /* jendela keterlibatan: setelah asisten menjawab / dipanggil, ucapan lanjutan pemilik dianggap untuk asisten */
@@ -4859,7 +4883,7 @@ function makeEngagement(getSec) {
   return { engage(ms) { until = Date.now() + (ms != null ? ms : (getSec ? getSec() : 15) * 1000); }, end() { until = 0; }, get engaged() { return Date.now() < until; }, get left() { return Math.max(0, until - Date.now()); } };
 }
 
-NK.gate = { classify, arbitrate, makeEngagement, findWake, stripWake, WAKE };
+NK.gate = { classify, classifyFirst, arbitrate, arbitrateEx, makeEngagement, findWake, stripWake, WAKE };
 
 })(globalThis.NK = globalThis.NK || {});
 
@@ -8782,7 +8806,8 @@ const S = {
   tts: { state: 'idle', device: '', loading: null, q: Promise.resolve(), lastError: '' },
   cache: { llm: {}, stt: null, tts: null, at: 0 },
   loadQ: Promise.resolve(), H: {}, injected: null, fixed: null, healing: 0,
-  prog: null
+  prog: null,
+  tmo: { sttLoadIdle: 150000, sttRunBase: 45000, sttRunPerSec: 8000 }        // batas macet pengenal suara (md); bisa dipersingkat oleh uji lewat _tmo()
 };
 const emit = (e, p) => (S.H[e] || []).slice().forEach(fn => { try { fn(p); } catch (_) {} });
 const slotOf = b => (b && b.engine === 'wllama') ? S.cpu : S.gpu;
@@ -9194,14 +9219,33 @@ async function removeLlm(model) {
 }
 
 /* ---------------------------------------------------------------- pekerja suara: Whisper (telinga) dan Kokoro (suara neural Inggris) ---------------------------------------------------------------- */
+/* pekerja suara berhenti/macet: tolak semua permintaan yang menunggu, matikan pekerjanya, dan tandai model sebagai perlu dimuat ulang (dipakai onerror dan batas waktu) */
+function dropVoiceWorker(err, only) {
+  const V = S.voice, w = V.worker; if (only && w !== only) return;
+  const pend = Array.from(V.pending.values()); V.pending.clear();
+  try { w && w.terminate(); } catch (_) {} V.worker = null; V.init = null;
+  S.stt.state = S.stt.state === 'ready' ? 'idle' : S.stt.state; S.tts.state = S.tts.state === 'ready' ? 'idle' : S.tts.state;
+  for (const p of pend) { try { p.rej(err); } catch (_) {} }
+}
 function voiceWorker() {
   const V = S.voice; if (V.worker) return V.worker;
   const w = mkWorker('voice-worker.js'); V.worker = w;
   w.onmessage = ev => { const m = ev.data || {}, p = V.pending.get(m.id); if (!p) return; if (m.type === 'progress') { try { p.onProgress && p.onProgress(m); } catch (_) {} return; } V.pending.delete(m.id); if (m.type === 'error') p.rej(Object.assign(new Error(m.message || 'Galat pekerja suara'), { name: m.name || 'Error' })); else p.res(m); };
-  w.onerror = ev => { const err = new Error((ev && ev.message) || 'Pekerja suara berhenti'); for (const [, p] of V.pending) p.rej(err); V.pending.clear(); try { w.terminate(); } catch (_) {} V.worker = null; V.init = null; S.stt.state = S.stt.state === 'ready' ? 'idle' : S.stt.state; S.tts.state = S.tts.state === 'ready' ? 'idle' : S.tts.state; };
+  w.onerror = ev => { dropVoiceWorker(new Error((ev && ev.message) || 'Pekerja suara berhenti'), w); };
   return w;
 }
-function vrpc(msg, transfer, onProgress) { const V = S.voice, w = voiceWorker(), id = ++V.seq; return new Promise((res, rej) => { V.pending.set(id, { res, rej, onProgress }); try { w.postMessage(Object.assign({ id }, msg), transfer || []); } catch (e) { V.pending.delete(id); rej(e); } }); }
+/* opt.idleMs: bila pekerja tidak mengirim apa pun (hasil atau kemajuan unduhan) selama itu, anggap macet → pekerja dimatikan dan permintaan ditolak dengan code 'timeout'
+   (tanpa ini, satu pemuatan WebGPU yang menggantung di iPhone membuat pengenal suara "Memproses" selamanya) */
+function vrpc(msg, transfer, onProgress, opt) {
+  const V = S.voice, w = voiceWorker(), id = ++V.seq, lim = opt && opt.idleMs > 0 ? opt.idleMs : 0;
+  return new Promise((res, rej) => {
+    let tm = 0; const clear = () => { if (tm) { clearTimeout(tm); tm = 0; } };
+    const arm = () => { if (!lim) return; clear(); tm = setTimeout(() => { tm = 0; if (V.pending.has(id)) dropVoiceWorker(Object.assign(new Error('Pengenal suara tidak menjawab selama ' + Math.round(lim / 1000) + ' detik.'), { code: 'timeout' }), w); }, lim); };
+    V.pending.set(id, { res: v => { clear(); res(v); }, rej: e => { clear(); rej(e); }, onProgress: m => { arm(); if (onProgress) onProgress(m); } });
+    arm();
+    try { w.postMessage(Object.assign({ id }, msg), transfer || []); } catch (e) { clear(); V.pending.delete(id); rej(e); }
+  });
+}
 async function voiceInit() {
   const V = S.voice; if (V.init) return V.init; const th = (S.plan && S.plan.stt && S.plan.stt.threads) || 1;
   V.init = vrpc({ op: 'init', ort: baseUrl() + 'ort/', base: baseUrl(), threads: Math.max(th, (S.plan && S.plan.tts && S.plan.tts.piper && S.plan.tts.piper.threads) || 1) }).catch(e => { V.init = null; throw e; }); return V.init;
@@ -9228,12 +9272,13 @@ function sttEnsure(o) {
       for (const repo of s.repos) {
         try {
           await voiceInit();
-          await vrpc({ op: 'asr.load', repo, device: dev, dtype: sttDtype(dev) }, null, m => progress('stt', m.total ? m.loaded / m.total : 0, 'Mengunduh pengenal suara…', { file: m.file }));
+          await vrpc({ op: 'asr.load', repo, device: dev, dtype: sttDtype(dev) }, null, m => progress('stt', m.total ? m.loaded / m.total : 0, 'Mengunduh pengenal suara…', { file: m.file }), { idleMs: S.tmo.sttLoadIdle });
           T.state = 'ready'; T.model = s.id; T.device = dev; T.repo = repo; T.lastError = ''; T.fails = 0; S.installed.stt = { model: s.id, repo, device: dev, t: Date.now() }; saveInstalled(); S.cache.stt = true;
           try { NK.kv.del('idnavy.ia.loading.stt'); } catch (_) {} endProgress('stt'); emit('state', status()); return true;
         } catch (e) {
           lastErr = e; const SC = L().selfcheck, cls = SC ? SC.classifyError(e) : { kind: 'other' };
           if (cls.kind === 'net' || cls.kind === 'storage') { T.state = 'error'; T.lastError = cls.user; endProgress('stt'); try { NK.kv.del('idnavy.ia.loading.stt'); } catch (_) {} throw PErr(cls.kind === 'net' ? 'offline' : 'storage_full', cls.user); }
+          if (e && e.code === 'timeout') break;                                  // macet di mesin ini: jangan menunggu lagi untuk repo lain, langsung coba mesin berikutnya (CPU)
         }
       }
       if (dev === 'webgpu') { const ban = Object.assign({}, S.lessons.ban); ban['stt:webgpu'] = Date.now() + 6 * 3600000; S.lessons = Object.assign({}, S.lessons, { ban }); saveLessons(); }
@@ -9254,7 +9299,7 @@ function transcribe(pcm, o) {
       if (!pcm || pcm.length < 1600) return { ok: true, text: '', ms: 0 };
       await sttEnsure(); const t0 = performance.now();
       const lang = o.language === undefined ? 'indonesian' : whisperLang(o.language, SP);
-      const copy = new Float32Array(pcm); const r = await vrpc({ op: 'asr.run', pcm: copy, language: lang }, [copy.buffer]);
+      const copy = new Float32Array(pcm); const r = await vrpc({ op: 'asr.run', pcm: copy, language: lang }, [copy.buffer], null, { idleMs: Math.round(S.tmo.sttRunBase + dur * S.tmo.sttRunPerSec) });
       const ms = Math.round(performance.now() - t0), text = SP ? SP.cleanTranscript(r.text, dur) : String(r.text || '').trim();
       T.lastMs = ms; T.fails = 0; return { ok: true, text, raw: r.text, ms, dur };
     } catch (e) {
@@ -9416,7 +9461,8 @@ NK.ia = {
   on(e, fn) { (S.H[e] = S.H[e] || []).push(fn); },
   /* hanya untuk uji: mesin tiruan */
   _inject(x) { S.injected = x; S.assets = x ? true : null; if (x) S.inited = null; },
-  _reset() { S.gpu = newSlot('webllm'); S.cpu = newSlot('wllama'); S.inited = null; S.assets = null; S.injected = null; S.fixed = null; S.voice = { worker: null, init: null, seq: 0, pending: new Map() }; S.stt = Object.assign(S.stt, { state: 'idle', fails: 0, loading: null, q: Promise.resolve() }); S.tts = Object.assign(S.tts, { state: 'idle', loading: null, q: Promise.resolve() }); S.cache = { llm: {}, stt: null, tts: null, at: 0 }; S.loadQ = Promise.resolve(); }
+  _tmo(o) { Object.assign(S.tmo, o || {}); return Object.assign({}, S.tmo); },
+  _reset() { S.tmo = { sttLoadIdle: 150000, sttRunBase: 45000, sttRunPerSec: 8000 }; S.gpu = newSlot('webllm'); S.cpu = newSlot('wllama'); S.inited = null; S.assets = null; S.injected = null; S.fixed = null; S.voice = { worker: null, init: null, seq: 0, pending: new Map() }; S.stt = Object.assign(S.stt, { state: 'idle', fails: 0, loading: null, q: Promise.resolve() }); S.tts = Object.assign(S.tts, { state: 'idle', loading: null, q: Promise.resolve() }); S.cache = { llm: {}, stt: null, tts: null, at: 0 }; S.loadQ = Promise.resolve(); }
 };
 
 })(globalThis.NK = globalThis.NK || {});
@@ -12102,7 +12148,7 @@ function standaloneBlocks(root, rerender) {
   root.append(U.sec('Mendengarkan (tanpa tombol bicara)'),
     U.row('Dengarkan terus', U.sw(st.get('handsFree'), v => { st.set('handsFree', v); if (!v) NK.hands.stop(true); rerender(); }, 'Dengarkan terus', 'handsfree'), 'Mikrofon aktif sejak ketukan pertama di Beranda. iOS menghentikannya saat layar terkunci atau aplikasi ke latar belakang; ID NAVY menyambungnya lagi sendiri saat Anda kembali.'),
     U.row('Siapa yang ditanggapi', U.seg([['smart', 'Cerdas'], ['wake_only', 'Bila dipanggil'], ['all', 'Semua']], st.get('listenMode'), v => { st.set('listenMode', v); NK.hands.applyCfg(); rerender(); }, 'listenmode'),
-      'Cerdas: menanggapi bila dipanggil, saat percakapan berjalan, atau bila jelas berupa perintah; mengabaikan obrolan dengan orang lain. Bila dipanggil: hanya setelah “ID NAVY”, “Jarvis”, atau “Friday”.'),
+      'Cerdas: menanggapi bila dipanggil, saat percakapan berjalan, atau bila jelas berupa perintah; ucapan pertama setelah Anda mengetuk reaktor/layar selalu diterima. Obrolan dengan orang lain diabaikan (teks yang terdengar dan alasannya tampil sebentar, dengan tombol Proses). Bila dipanggil: hanya setelah “ID NAVY”, “Jarvis”, atau “Friday”, tanpa pengecualian.'),
     U.row('Tanpa kata panggil', U.sw(st.get('noWake'), v => { st.set('noWake', v); rerender(); }, 'Tanpa kata panggil', 'nowake'), 'Perintah yang jelas ditanggapi tanpa disapa lebih dulu (lebih rentan salah tangkap di keramaian).'),
     U.row('Tanya model bila ragu', U.sw(st.get('arbitrate'), v => { st.set('arbitrate', v); rerender(); }, 'Tanya model bila ragu', 'arbitrate'), 'Ucapan yang meragukan dikirim ke model cepat untuk ditentukan: ditujukan ke asisten atau ke orang lain.'));
   const ev = h('span', { class: 'hint', style: 'min-width:46px;text-align:right;margin:0', text: (Number(st.get('engageSec')) || 25) + ' dtk' });
@@ -13032,12 +13078,15 @@ NK.widgets = { mount, setView, get view() { return W.view; }, badge, subtitle, s
 /* ===== 98-hands.js ===== */
 /* ID NAVY — 98-hands: mode tanpa tombol bicara (selalu mendengar).
    Telinga (73-ears) → verifikasi suara pemilik → Whisper di perangkat → penyaring lawan bicara (74-gate) → giliran ke otak.
-   Mikrofon dijeda saat ID NAVY sendiri berbicara/bernyanyi. Jendela percakapan membuat lanjutan tidak perlu menyebut nama lagi. */
+   Mikrofon dijeda saat ID NAVY sendiri berbicara/bernyanyi. Jendela percakapan membuat lanjutan tidak perlu menyebut nama lagi.
+   "Ketukan pertama": saat pemilik sengaja mengetuk untuk mulai bicara, ucapan PERTAMA sesudahnya (60 dtk) diterima tanpa kata panggil — ketukan itulah panggilannya.
+   Ucapan yang diabaikan tidak lagi diam-diam: teks dan alasannya dikabarkan ke antarmuka (onIgnored) supaya pemilik tahu suaranya terbaca dan apa yang perlu dilakukan. */
 (function (NK) {
 'use strict';
 
 const H = {}; const emit = (e, p) => (H[e] || []).slice().forEach(fn => { try { fn(p); } catch (x) { NK.log('error', 'hands ' + e, x && x.message); } });
-const S = { hooks: null, on: false, eng: null, tail: 0, held: false, poll: 0, wantOn: false, stage: 'off', seen: {}, startedOnce: false, last: null };
+const ARM_MS = 60000, TALK_MIN_CAP = 150000;
+const S = { hooks: null, on: false, eng: null, tail: 0, held: false, poll: 0, wantOn: false, stage: 'off', seen: {}, startedOnce: false, last: null, armUntil: 0, emptyRun: 0, talkSince: 0, talkFree: false, earsT: 0, earsShown: false };
 
 const ST = () => NK.store;
 function cfg() {
@@ -13063,23 +13112,50 @@ const ERR = {
 };
 function reportError(e) { const code = (e && e.code) || 'error'; const msg = ERR[code] || (e && e.message) || 'Gangguan mendengarkan.'; once('err:' + code + ':' + Math.floor(Date.now() / 30000), () => S.hooks && S.hooks.onError && S.hooks.onError(msg, code)); emit('error', { code, message: msg }); }
 
+const isArmed = ev => S.armUntil > 0 && ((ev && ev.at) ? ev.at <= S.armUntil + 1500 : Date.now() <= S.armUntil);
 async function onText(ev) {
   const hk = S.hooks; if (!hk) return; const text = String(ev.text || '').trim(); if (!text) return; const c = cfg(), o = ev.owner || {};
-  const ownerOk = o.enrolled ? o.ok : null, last = hk.lastReply ? hk.lastReply() : '';
-  const r = NK.gate.classify(text, { engaged: S.eng.engaged, mode: c.mode, ownerOk, noWake: c.noWake });
-  emit('heard', { text, direct: r.direct, unsure: r.unsure, reason: r.reason, score: r.score });
+  S.emptyRun = 0;
+  const ownerOk = o.enrolled ? o.ok : null, last = hk.lastReply ? hk.lastReply() : '', armed = isArmed(ev), engaged = S.eng.engaged;
+  const ctx = { engaged, mode: c.mode, ownerOk, noWake: c.noWake };
+  const r = armed ? NK.gate.classifyFirst(text, ctx) : NK.gate.classify(text, ctx);
+  emit('heard', { text, direct: r.direct, unsure: r.unsure, reason: r.reason, score: r.score, armed });
   if (r.direct) return dispatch(r.text, c);
-  if (r.unsure && c.arbitrate && hk.ask) { const yes = await NK.gate.arbitrate(text, { last }, hk.ask); if (yes) return dispatch(text, c); return ignore('ditujukan ke orang lain (arbitrase)'); }
-  ignore(r.reason);
+  if (r.unsure && c.arbitrate && hk.ask) {
+    const a = await NK.gate.arbitrateEx(text, { last }, hk.ask);                         // 'yes' | 'no' | 'none' (model belum siap / tak menjawab)
+    if (a === 'yes' || (a === 'none' && (engaged || S.eng.engaged))) return dispatch(text, c);   // sedang berpercakapan dan penengah tak menjawab: jangan tinggalkan pemilik tanpa jawaban
+    return ignore(a === 'no' ? 'ditujukan ke orang lain (arbitrase)' : 'model penengah belum menjawab', text, 'other');
+  }
+  ignore(r.reason, text, ownerOk === false ? 'owner' : 'other');
 }
-function dispatch(text, c) { S.eng.engage((c || cfg()).engageSec * 1000); S.hooks.submit(text, { tag: 'suara', hands: true }); }
-function ignore(reason) { emit('ignored', { reason }); S.hooks && S.hooks.onIgnored && S.hooks.onIgnored(reason); }
+function dispatch(text, c) { S.armUntil = 0; S.eng.engage((c || cfg()).engageSec * 1000); S.hooks.submit(text, { tag: 'suara', hands: true }); }
+function ignore(reason, text, kind) { emit('ignored', { reason, text: text || '', kind: kind || 'other' }); S.hooks && S.hooks.onIgnored && S.hooks.onIgnored(reason, text || '', kind || 'other'); }
 
 function pollHold() {
-  const hk = S.hooks; if (!hk || !S.on) return; const talking = !!(hk.speaking && hk.speaking()), now = Date.now();
+  const hk = S.hooks; if (!hk || !S.on) return; const now = Date.now(), sing = !!(NK.perform && NK.perform.playing);
+  let talking = !!(hk.speaking && hk.speaking());
+  /* pengaman "mikrofon tuli": bila status berbicara tak kunjung selesai (peristiwa selesai tak datang di iOS), mikrofon dibuka lagi setelah batas wajar (kecuali sedang bernyanyi) */
+  if (talking && !sing) {
+    if (!S.talkSince) S.talkSince = now;
+    const cap = Math.max(TALK_MIN_CAP, 60000 + String((hk.lastReply && hk.lastReply()) || '').length * 130);
+    if (now - S.talkSince > cap) { if (!S.talkFree) { S.talkFree = true; try { NK.log('warn', 'hands: status berbicara macet, mikrofon dibuka lagi'); } catch (_) {} emit('stuck', { ms: now - S.talkSince }); } talking = false; }
+  } else { S.talkSince = 0; S.talkFree = false; }
   if (talking) S.tail = now + 450;
-  const want = talking || now < S.tail || document.visibilityState === 'hidden' || (NK.widgets && NK.widgets.lock && NK.widgets.lock.on);
+  const want = !!(talking || now < S.tail || document.visibilityState === 'hidden' || (NK.widgets && NK.widgets.lock && NK.widgets.lock.on));
   if (want !== S.held) { S.held = want; try { NK.ears.hold(want); } catch (_) {} emit('hold', { held: want, talking }); if (!want) S.eng.engage(); }
+}
+
+/* kabari antarmuka sampai pengenal suara (Whisper) benar-benar siap: memuatnya pertama kali di iPhone bisa puluhan detik, dan tanpa kabar itu terasa seperti "tidak bisa memproses suara" */
+function watchEars() {
+  clearInterval(S.earsT); S.earsT = 0; S.earsShown = false; const ia = NK.ia; if (!ia || !ia.status) return; let n = 0;
+  S.earsT = setInterval(() => {
+    if (!S.on) { clearInterval(S.earsT); S.earsT = 0; return; }
+    let st = null; try { st = ia.status(); } catch (_) {} if (!st || !st.stt) return;
+    if (st.stt.state === 'ready') { clearInterval(S.earsT); S.earsT = 0; if (S.earsShown) emit('ears', { state: 'ready' }); return; }
+    if (st.stt.state === 'error' || ++n > 600) { clearInterval(S.earsT); S.earsT = 0; return; }              // galat dilaporkan lewat 'error'; berhenti memantau setelah ±7 menit
+    const p = st.prog && !st.prog.done && st.prog.kind === 'stt' ? st.prog : null;
+    if (st.stt.state === 'loading' || p) { S.earsShown = true; emit('ears', { state: 'loading', pct: p ? p.pct : 0, cached: !!(st.cache && st.cache.stt) }); }
+  }, 700);
 }
 
 const hands = NK.hands = {
@@ -13093,23 +13169,31 @@ const hands = NK.hands = {
     if (S.hooks) return; S.hooks = hooks; S.eng = NK.gate.makeEngagement(() => cfg().engageSec);
     NK.ears.loadOwner(); applyCfg();
     NK.ears.on('text', onText); NK.ears.on('error', reportError);
-    NK.ears.on('ignored', e => { if (e && e.d != null) { emit('ignored', { reason: e.reason, d: e.d, T: e.T }); S.hooks.onIgnored && S.hooks.onIgnored('bukan suara pemilik'); } });
+    NK.ears.on('ignored', e => {
+      if (e && e.d != null) { emit('ignored', { reason: e.reason, d: e.d, T: e.T, kind: 'owner' }); S.hooks.onIgnored && S.hooks.onIgnored('bukan suara pemilik', '', 'owner'); }
+      else if (e && e.reason === 'tidak ada ucapan jelas') { S.emptyRun++; emit('empty', { n: S.emptyRun }); if (S.emptyRun === 3 || S.emptyRun % 8 === 0) S.hooks.onIgnored && S.hooks.onIgnored('tidak ada ucapan jelas', '', 'empty'); }   // bicara terus tetapi tak terbaca
+    });
     NK.ears.on('level', l => hooks.onLevel && hooks.onLevel(l)); NK.ears.on('speech', e => { emit('speech', e); });
     NK.ears.on('state', e => { if (S.on) setStage(e.state === 'processing' ? 'processing' : e.state === 'listening' ? 'listening' : e.state === 'recovering' ? 'starting' : 'off'); });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.wantOn && !NK.ears.active) hands.resume(); });
   },
-  async start() {
+  /* opt.arm: dipanggil dari ketukan pemilik → ucapan pertama sesudahnya diterima tanpa kata panggil. Pemulihan otomatis (resume) tidak "mempersenjatai". */
+  async start(opt) {
     if (S.on) return true; if (!S.hooks) return false; applyCfg(); setStage('starting'); S.wantOn = true;
-    try { await NK.ears.start(); S.on = true; S.startedOnce = true; S.held = false; setStage('listening'); clearInterval(S.poll); S.poll = setInterval(pollHold, 100); return true; }
+    try { await NK.ears.start(); S.on = true; S.startedOnce = true; S.held = false; setStage('listening'); clearInterval(S.poll); S.poll = setInterval(pollHold, 100); if (opt && opt.arm) hands.arm(); watchEars(); return true; }
     catch (e) { S.on = false; S.wantOn = false; setStage('off'); reportError(e); return false; }
   },
-  stop(userAction) { S.wantOn = false; S.on = false; clearInterval(S.poll); S.poll = 0; try { NK.ears.stop(); } catch (_) {} setStage('off'); if (userAction) S.eng.end(); },
-  async toggle() { if (S.on) { hands.stop(true); return 'off'; } return (await hands.start()) ? 'on' : 'error'; },
+  stop(userAction) { S.wantOn = false; S.on = false; clearInterval(S.poll); S.poll = 0; clearInterval(S.earsT); S.earsT = 0; S.armUntil = 0; try { NK.ears.stop(); } catch (_) {} setStage('off'); if (userAction) S.eng.end(); },
+  async toggle() { if (S.on) { hands.stop(true); return 'off'; } return (await hands.start({ arm: true })) ? 'on' : 'error'; },
+  /* "sekarang saya bicara kepadamu": ucapan PERTAMA berikutnya (60 dtk) diterima tanpa kata panggil (percakapan baru terbuka setelah diterima, lewat dispatch) */
+  arm(ms) { if (!S.eng || cfg().mode === 'wake_only') return; const t = ms > 0 ? ms : ARM_MS;       // mode "Bila dipanggil" adalah pilihan sengaja: ketukan tidak membuat pengecualian
+    S.armUntil = Date.now() + t; emit('armed', { ms: t }); },
+  get armed() { return S.armUntil > Date.now(); },
   /* kembali dari latar belakang: coba sambung diam-diam; bila iOS menolak tanpa ketukan, minta ketukan */
   async resume() { if (S.on) return true; const ok = await hands.start(); if (!ok) { setStage('off'); emit('need-tap', {}); } return ok; },
   touch() { if (S.eng) S.eng.engage(); },
   applyCfg, cfg,
-  _S: S
+  _S: S, _poll: pollHold
 };
 
 })(globalThis.NK = globalThis.NK || {});
@@ -13715,7 +13799,7 @@ function renderFoot() {
   if (timers.length) f.append(h('b', { text: 'Timer ' + NK.fmtMMSS((timers[0].due - Date.now()) / 1000) }), ' ' + (timers[0].label || '') + (timers.length > 1 ? ' (+' + (timers.length - 1) + ')' : ''));
   else if (A.voiceWarn) f.append(A.voiceWarn);
   else if (VS.owns && VS.soundOn === false && ST.get('speak')) f.append('Suara mati — ketuk ikon speaker di kanan atas untuk menyalakan.');
-  else if (SA && VO.canListen) { if (NK.hands.active) f.append(h('b', { text: 'Bicara saja' }), ' atau panggil “ID NAVY” · ketuk reaktor untuk membisukan'); else f.append(h('b', { text: 'Ketuk reaktor' }), ' untuk mulai mendengarkan'); }
+  else if (SA && VO.canListen) { if (NK.hands.active) f.append(h('b', { text: 'Bicara' }), ', atau awali “Jarvis, …” / “ID NAVY, …” · ketuk reaktor untuk membisukan'); else f.append(h('b', { text: 'Ketuk reaktor' }), ' untuk mulai mendengarkan'); }
   else if (VO.canListen) { if (coarsePointer()) f.append(h('b', { text: 'Ketuk orb' }), ' untuk bicara · ketuk lagi untuk berhenti'); else f.append(h('kbd', { text: 'Spasi' }), ' untuk bicara · ', h('kbd', { text: 'Esc' }), ' berhenti'); }
   else f.append('Ketik pesan di bawah' + (VO.kind === 'none' ? ' — suara keluar tidak tersedia di tampilan ini' : ' — dikte tidak tersedia di tampilan ini'));
   const key = f.textContent; if (key !== foot) { foot = key; U.setFoot(f); }
@@ -13730,7 +13814,7 @@ function buildEmpty() {
   const sy = NK.sync.st;
   return h('div', { class: 'empty' },
     h('h2', { text: 'Halo, saya ID NAVY.' }),
-    h('p', { text: SA ? 'Bicara saja kapan pun, atau ketik di bawah. Beranda menampilkan reaktor dan subtitle.' : VO.canListen ? (coarsePointer() ? 'Ketuk orb, lalu bicara. Atau ketik di bawah.' : 'Ketuk orb atau tekan Spasi, lalu bicara. Atau ketik di bawah.') : 'Ketik di bawah — dikte suara tidak tersedia di tampilan ini.' }),
+    h('p', { text: SA ? 'Ketuk reaktor lalu bicara. Berikutnya awali dengan “Jarvis, …” atau “ID NAVY, …”. Atau ketik di bawah.' : VO.canListen ? (coarsePointer() ? 'Ketuk orb, lalu bicara. Atau ketik di bawah.' : 'Ketuk orb atau tekan Spasi, lalu bicara. Atau ketik di bawah.') : 'Ketik di bawah — dikte suara tidak tersedia di tampilan ini.' }),
     h('div', { class: 'meta', style: 'justify-content:center;margin-top:10px' },
       tag(SA ? brainTag() : !!A.caps.sample, SA ? 'Otak AI' : 'Claude'), tag(VO.kind === 'claude' || VO.kind === 'device' ? true : VO.kind === 'browser' ? 'mid' : false, VO.kind === 'browser' ? 'Suara (cadangan)' : 'Suara'), tag(VO.canListen, SA ? 'Mikrofon' : 'Dikte'), tag(sy.phase === 'unlocked' ? true : sy.phase === 'locked' ? 'mid' : false, 'Sinkron')));
 }
@@ -13961,7 +14045,7 @@ async function deviceAction(m, t) {
       if (!res) return same('Dibatalkan.');
       return res.type === 'code' ? { shown: scanShown(res.result), spoken: res.result.spoken || res.result.title, tag: 'Pindai' } : { shown: visionShown(res.result), spoken: res.result.spoken, tag: 'Gambar' };
     }
-    case 'listen': { if (m.on) { const r = await NK.hands.start(); return same(r ? 'Mendengarkan.' : 'Mikrofon belum bisa dinyalakan.'); } NK.hands.stop(true); return same('Mikrofon dibisukan. Ketuk reaktor untuk menyalakan lagi.'); }
+    case 'listen': { if (m.on) { const r = await NK.hands.start({ arm: true }); return same(r ? 'Mendengarkan.' : 'Mikrofon belum bisa dinyalakan.'); } NK.hands.stop(true); return same('Mikrofon dibisukan. Ketuk reaktor untuk menyalakan lagi.'); }
   }
   return same('Perintah itu belum saya kenali.');
 }
@@ -14003,6 +14087,18 @@ function coreStatus() {
   if (NK.installui) NK.installui.start();                           // tawaran pasang-sebagai-aplikasi: sekali, setelah kartu pasang otak (bila ada) selesai
   refreshState(); renderEmpty(); U.refreshSheet('settings');
 }
+/* ucapan terbaca tetapi tidak diproses: katakan APA yang terdengar dan KENAPA, plus satu ketukan "Proses" — tidak lagi diam-diam */
+let hintAt = 0;
+function explainIgnored(reason, text, kind) {
+  const now = Date.now(); if (now - hintAt < 12000) return;
+  const t = String(text || '').replace(/\s+/g, ' ').trim(), shown = t.length > 64 ? t.slice(0, 61) + '…' : t;
+  if (kind === 'empty') { hintAt = now; U.toast('Suara Anda masuk, tetapi belum terbaca jelas. Dekatkan iPhone ke mulut (±20 cm), bicara sedikit lebih keras, dan kurangi bising.', { kind: 'warn', ms: 9000 }); return; }
+  if (kind === 'owner') { hintAt = now; U.toast('Suara tidak cocok dengan cap suara pemilik, jadi diabaikan. Matikan “Hanya tanggapi suara saya” di Pengaturan, atau daftarkan ulang suara Anda.', { kind: 'warn', ms: 9000 }); return; }
+  if (!t) return;
+  hintAt = now;
+  const why = ST.get('listenMode') === 'wake_only' ? 'mode “Bila dipanggil” aktif' : 'tidak ada panggilan';
+  U.toast('Terdengar: “' + shown + '” — belum diproses (' + why + '). Awali dengan “Jarvis,” atau “ID NAVY,”, atau ketuk Proses.', { kind: 'warn', ms: 10000, action: { label: 'Proses', fn: () => { NK.hands.touch(); submit(t, { tag: 'suara', hands: true }); } } });
+}
 function bootStandalone() {
   A.caps.sample = NK.core.makeSample(); const sample = A.caps.sample; onSample(sample);
   VO.attach({ server: true }).then(() => { refreshState(); renderFoot(); renderEmpty(); U.refreshSheet('settings'); });
@@ -14011,10 +14107,15 @@ function bootStandalone() {
     submit: (text, o) => submit(text, o), speaking: () => VO.speaking || (NK.perform && NK.perform.playing), lastReply: () => lastReply,
     ask: async p => { const r = await sample([{ role: 'user', content: String(p) }], { system: 'Jawab persis satu kata.', maxTokens: 8, modelTier: 'quick', tiny: true, background: true }); return r && r.text; },
     onLevel: l => { if (U.orb) U.orb.pulse(l * 0.22); }, onError: msg => U.toast(msg, { kind: 'warn', ms: 9000 }),
-    onIgnored: () => { U.setTelemetry({ mic: 'ABAI' }); setTimeout(refreshState, 1200); }
+    onIgnored: (reason, text, kind) => { U.setTelemetry({ mic: 'ABAI' }); setTimeout(refreshState, 1200); explainIgnored(reason, text, kind); }
   });
   NK.hands.on('stage', refreshState); NK.hands.on('need-tap', () => { U.toast('Ketuk reaktor untuk melanjutkan mendengarkan.', { ms: 5000 }); refreshState(); renderFoot(); });
   NK.hands.on('heard', e => { if (e.direct) NK.widgets.subtitleHold(); });
+  /* pengenal suara (Whisper) memuat/unduh pertama kali bisa puluhan detik: tampilkan kabarnya supaya tidak terkesan "tidak bisa memproses suara" */
+  NK.hands.on('ears', e => {
+    if (e.state === 'loading') NK.widgets.subtitle((e.cached ? 'Memuat pengenal suara dari penyimpanan…' : 'Mengunduh pengenal suara…') + (e.pct > 0.01 ? ' ' + Math.round(e.pct * 100) + '%' : ''), { hold: false });
+    else if (e.state === 'ready') NK.widgets.subtitle('Pengenal suara siap. Silakan bicara.', { ms: 2600 });
+  });
   VO.on('subtitle', e => NK.widgets.subtitle(e && e.text, { hold: false, ms: e && e.ms })); VO.on('level', l => { if (U.orb) U.orb.pulse(l * 0.4); });
   VO.on('tts-state', e => { if (e && e.state === 'idle') NK.widgets.subtitleEnd(); });
   VO.on('fallback', e => {
@@ -14023,9 +14124,11 @@ function bootStandalone() {
   NK.perform.on('text', e => NK.widgets.subtitle(e && e.text, { hold: false })); NK.perform.on('level', l => { if (U.orb) U.orb.pulse(l * 0.4); });
   NK.perform.on('state', e => { if (e && e.state === 'idle') NK.widgets.subtitleEnd(1200); refreshState(); });
   document.addEventListener('click', ev => {                      // ketukan pertama di Beranda = izin gerakan pengguna untuk mikrofon dan audio
-    if (!ST.get('handsFree') || NK.hands.started || NK.hands.wanted || NK.widgets.view !== 'home') return;
+    if (!ST.get('handsFree') || NK.widgets.view !== 'home') return;
     const el = ev.target && ev.target.closest ? ev.target : null; if (!el || !el.closest('.stage') || el.closest('button,a,input,select,.dock,.hud,#orbBox')) return;
-    NK.audio.unlock(); NK.hands.start();
+    if (NK.hands.active) { NK.hands.arm(); return; }                // sudah mendengarkan: ketukan di layar = "sekarang saya bicara kepadamu" (tanpa kata panggil)
+    if (NK.hands.started || NK.hands.wanted) return;
+    NK.audio.unlock(); NK.hands.start({ arm: true });
   }, true);
   NK.device.on('notify', ev => onNotify(ev && ev.items)); NK.device.notes.start();
   NK.widgets.lock.init(() => (Number(ST.get('lockAfter')) || 120) * 1000);
@@ -14367,7 +14470,7 @@ function onDictIdle(reason) {
 function onOrbSA() {
   if (busy() || VO.speaking) { cancelTurn(); return; }
   NK.audio.unlock(); A.audio = NK.audio.ctx();
-  NK.hands.toggle().then(r => { if (r === 'on') U.toast('Mendengarkan. Bicara saja atau panggil “ID NAVY”.', { ms: 2600 }); else if (r === 'off') U.toast('Mikrofon dibisukan. Ketuk reaktor untuk menyalakan lagi.', { ms: 3200 }); refreshState(); renderFoot(); });
+  NK.hands.toggle().then(r => { if (r === 'on') U.toast('Mendengarkan. Silakan bicara; lain kali awali dengan “Jarvis,” atau “ID NAVY,”.', { ms: 3200 }); else if (r === 'off') U.toast('Mikrofon dibisukan. Ketuk reaktor untuk menyalakan lagi.', { ms: 3200 }); refreshState(); renderFoot(); });
 }
 function onMic() {
   if (SA) { onOrbSA(); return; }
